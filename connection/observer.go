@@ -11,16 +11,17 @@ import (
 )
 
 const (
-	LogFieldConnectionID      = "connection"
-	LogFieldLocation          = "location"
-	LogFieldIPAddress         = "ip"
-	LogFieldProtocol          = "protocol"
-	observerChannelBufferSize = 16
+	LogFieldConnectionID       = "connection"
+	LogFieldLocation           = "location"
+	LogFieldIPAddress          = "ip"
+	LogFieldProtocol           = "protocol"
+	LogFieldKeyExchange        = "key_exchange"
+	LogFieldSignatureAlgorithm = "signature_algorithm"
+	observerChannelBufferSize  = 16
 )
 
 type Observer struct {
 	log             *zerolog.Logger
-	logTransport    *zerolog.Logger
 	metrics         *tunnelMetrics
 	tunnelEventChan chan Event
 	addSinkChan     chan EventSink
@@ -30,10 +31,9 @@ type EventSink interface {
 	OnTunnelEvent(event Event)
 }
 
-func NewObserver(log, logTransport *zerolog.Logger) *Observer {
+func NewObserver(log *zerolog.Logger) *Observer {
 	o := &Observer{
 		log:             log,
-		logTransport:    logTransport,
 		metrics:         newTunnelMetrics(),
 		tunnelEventChan: make(chan Event, observerChannelBufferSize),
 		addSinkChan:     make(chan EventSink, observerChannelBufferSize),
@@ -55,7 +55,7 @@ func (o *Observer) logConnecting(connIndex uint8, address net.IP, protocol Proto
 		Msg("Registering tunnel connection")
 }
 
-func (o *Observer) logConnected(connectionID uuid.UUID, connIndex uint8, location string, address net.IP, protocol Protocol) {
+func (o *Observer) logConnected(connectionID uuid.UUID, connIndex uint8, location string, address net.IP, protocol Protocol, tlsInfo TLSInfo) {
 	o.log.Info().
 		Int(management.EventTypeKey, int(management.Cloudflared)).
 		Str(LogFieldConnectionID, connectionID.String()).
@@ -63,6 +63,8 @@ func (o *Observer) logConnected(connectionID uuid.UUID, connIndex uint8, locatio
 		Str(LogFieldLocation, location).
 		IPAddr(LogFieldIPAddress, address).
 		Str(LogFieldProtocol, protocol.String()).
+		Str(LogFieldKeyExchange, tlsInfo.KeyExchange).
+		Str(LogFieldSignatureAlgorithm, tlsInfo.SignatureAlgorithm).
 		Msg("Registered tunnel connection")
 	o.metrics.registerServerLocation(uint8ToString(connIndex), location)
 }
@@ -71,8 +73,8 @@ func (o *Observer) sendRegisteringEvent(connIndex uint8) {
 	o.sendEvent(Event{Index: connIndex, EventType: RegisteringTunnel})
 }
 
-func (o *Observer) sendConnectedEvent(connIndex uint8, protocol Protocol, location string, edgeAddress net.IP) {
-	o.sendEvent(Event{Index: connIndex, EventType: Connected, Protocol: protocol, Location: location, EdgeAddress: edgeAddress})
+func (o *Observer) sendConnectedEvent(connIndex uint8, protocol Protocol, location string, edgeAddress net.IP, tlsInfo TLSInfo) {
+	o.sendEvent(Event{Index: connIndex, EventType: Connected, Protocol: protocol, Location: location, EdgeAddress: edgeAddress, TLSInfo: tlsInfo})
 }
 
 func (o *Observer) SendURL(url string) {

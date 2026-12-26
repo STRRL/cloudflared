@@ -86,15 +86,12 @@ Notes on linting:
   with the standard library's `crypto` package. Do NOT duplicate TLS curve
   or cipher selection logic in other packages.
 - `tlsconfig/`: Builds the base `*tls.Config` used for edge connections
-  (`CreateTunnelConfig`) and loads origin/CA pools. Curve selection is
-  intentionally NOT set here; it is applied per-connection from the
-  `crypto/` package so the same config can be cloned and reused across
-  protocols.
+  (`CreateTunnelConfig`, which enforces `MinVersion: tls.VersionTLS13`) and
+  loads origin/CA pools. Curve selection is intentionally NOT set here; it is
+  applied per-connection from the `crypto/` package so the same config can be
+  cloned and reused across protocols.
 - `features/`: Runtime feature flags including `PostQuantumMode`
   (`PostQuantumPrefer` = default, `PostQuantumStrict` = `--post-quantum`).
-- `fips/`: Build-tag driven FIPS detection. Only `fips.IsFipsEnabled()` is
-  exposed; never branch on `fipsEnabled` inside a function if the two
-  branches return the same value.
 
 ### Function and Method Guidelines
 
@@ -158,7 +155,7 @@ func TestMetricsListenerCreation(t *testing.T) {
 ```go
 const (
     MaxGracePeriod       = time.Minute * 3
-    MaxConcurrentStreams = math.MaxUint32
+    MaxConcurrentStreams = math.MaxInt32
     LogFieldConnIndex    = "connIndex"
 )
 
@@ -206,6 +203,10 @@ type TunnelProperties struct {
 
 ### TLS & Post-Quantum key exchange
 
+- All edge TLS configurations (QUIC, HTTP/2, and edge connectivity pre-check
+  probes) enforce `MinVersion: tls.VersionTLS13` by default via
+  `tlsconfig.CreateTunnelConfig`, regardless of `PostQuantumMode`. Origin TLS
+  configurations remain unchanged.
 - Per-connection TLS configuration for edge connections is built via
   `cfdcrypto.TLSConfigWithCurvePreferences(tlsConfig, pqMode)`. It clones
   the provided `*tls.Config` and sets `CurvePreferences` based on `pqMode`,
@@ -214,12 +215,16 @@ type TunnelProperties struct {
   exported `TLSConfigWithCurvePreferences` is the only supported entry
   point.
 - Two PQ modes are supported and apply identically to QUIC and HTTP/2:
-  - `PostQuantumPrefer` (default): `[X25519MLKEM768, P256Kyber768Draft00, CurveP256]`
-  - `PostQuantumStrict` (`--post-quantum`): `[X25519MLKEM768, P256Kyber768Draft00]`
+  - `PostQuantumPrefer` (default): `[X25519MLKEM768, CurveP256]`
+  - `PostQuantumStrict` (`--post-quantum`): `[X25519MLKEM768]`
 - FIPS and non-FIPS builds use the same curve list. Do NOT reintroduce a
   `fipsEnabled` branch in curve-selection code; if the two modes ever
   diverge, express the divergence inside `crypto/` so call sites remain
   untouched.
+- FIPS and non-FIPS artifacts remain separate. Ordinary builds use
+  `GOFIPS140=off`; `FIPS=true` builds and internal container images use
+  `GOFIPS140=latest`. This runtime-level distinction enforces FIPS algorithms
+  for origin connections without changing the explicit edge curve list above.
 - HTTP/2 supports post-quantum handshakes. Never re-add a
   `PostQuantumStrict`-based rejection to H2 code paths, and never force
   `--post-quantum` to select QUIC-only in protocol selection.
@@ -230,11 +235,25 @@ type TunnelProperties struct {
 - Support both file-based and CLI flag configuration
 - Provide sensible defaults
 
+### Tunnel bootstrap
+
+- When `support_tunnel_bootstrap` is enabled, named and Quick Tunnels wait for
+  valid QUIC and HTTP/2 SNIs from the Tunnel Bootstrap Worker (`POST /v1/bootstrap`)
+  before the first edge connection. The Worker is authoritative: requests retry
+  until validation succeeds or shutdown cancels the fetch.
+- Enabling `--post-quantum` always enables `support_tunnel_bootstrap` regardless
+  of the `cfd-features.argotunnel.com` TXT rollout, DNS lookup failures, or
+  local `--features` settings.
+- Ordinary reconnects reuse the bootstrapped SNIs. An account region change
+  drains the connection group before refreshing only the QUIC SNI; the HTTP/2
+  SNI is kept until the full region-change refresh is implemented (TUN-11529).
+
 ### Metrics and Observability
 
 - Instrument code with Prometheus metrics
 - Use OpenTelemetry for distributed tracing
 - Include structured logging with relevant context
+- Check if metrics are emitted as deltas to confirm need to guard for zero values, such as when importing or updating dependencies, e.g. quic-go
 
 ## Boundaries
 
@@ -259,13 +278,27 @@ type TunnelProperties struct {
 - Making breaking changes to public APIs
 - Changing logging levels or structured logging fields
 
+### Breaking Change Policy
+
+Removing or renaming a CLI flag, environment variable, configuration key, alias, or
+subcommand is a **breaking change** and requires advance notice:
+
+1. A new entry must be added to the [Cloudflare Tunnel changelog](https://developers.cloudflare.com/changelog/product/tunnel/)
+   and published in a release **at least 3 months before** the removal takes effect.
+2. The entry must name every affected flag/alias/env var, state the planned removal
+   date or release, and describe the migration path.
+3. The actual removal PR must not be merged until that notice has shipped in a
+   released version.
+
+If you are asked to remove a flag or similar user-visible interface without a prior
+notice, do not proceed without explicit confirmation.
+
 ### 🚫 Never Do
 
 - Ignore errors without explicit handling (`_ = err`)
 - Use generic package names (`util`, `helper`, `common`)
 - Commit code that fails `make test lint`
 - Use `fmt.Print*` instead of structured logging
-- Modify vendor dependencies directly
 - Commit secrets, credentials, or sensitive data
 - Use deprecated or unsafe Go patterns
 - Skip testing for new functionality
@@ -274,7 +307,17 @@ type TunnelProperties struct {
 ## Dependencies Management
 
 - Use Go modules (`go.mod`) exclusively
-- Vendor dependencies for reproducible builds
+- The `go` directive in `go.mod` must include the patch version (`major.minor.patch`).
+  It is the exact Go version for builds and tests: the Makefile exports
+  `GOTOOLCHAIN=go<version>` from it unless Go is configured with `GOTOOLCHAIN=local`.
+  Cloudflare's internal Go package sets that so its patches are never replaced by an
+  upstream toolchain (RFC-028); never override it. Do not add a `toolchain` directive.
+  When bumping Go, align all CI, Docker image, and documentation version references,
+  including the Linux CI builder image and digest; see README's "Updating Go" section.
+- Resolve dependencies from the locked module graph with `go mod download`; do not vendor dependencies.
+- Builds, tests, vet, and lint use `-mod=readonly`; `go.mod` and `go.sum` must not drift in CI.
+- Linux CI uses Athens before public and direct module sources; macOS and Windows use the public proxy directly.
+- CI caches modules in `$GOMODCACHE` and compiled packages in `$GOCACHE` under `.cache/go/` for Go-running jobs.
 - Keep dependencies up-to-date and secure
 - Prefer standard library when possible
 - Cloudflared uses a fork of quic-go always check release notes before bumping
