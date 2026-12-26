@@ -33,7 +33,7 @@ RUN go mod download
 COPY . .
 
 # compile cloudflared with the duckmon tag
-RUN make cloudflared GO_BUILD_TAGS="duckmon" LINK_FLAGS="-s -w"
+RUN make cloudflared GO_BUILD_TAGS="-tags duckmon" LINK_FLAGS="-s -w"
 
 # use a distroless base image with glibc and libstdc++, which the duckmon
 # static library needs; debian13 matches the libstdc++ of the builder image
