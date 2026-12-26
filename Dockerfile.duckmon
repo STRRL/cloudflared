@@ -25,7 +25,8 @@ RUN cd "$(go env GOROOT)" \
 WORKDIR /go/src/github.com/cloudflare/cloudflared/
 
 # Download dependencies in their own layer so source-only changes reuse it.
-COPY go.duckmon.mod go.duckmon.sum ./
+# go.mod must be present alongside go.duckmon.mod so Go recognizes the module root.
+COPY go.mod go.sum go.duckmon.mod go.duckmon.sum ./
 RUN go mod download
 
 # copy our sources into the builder image
