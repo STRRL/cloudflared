@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional upstream release tag to sync (e.g. 2026.12.2). Defaults to latest stable release."
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -22,16 +27,27 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
 
       - name: Sync the latest stable release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
           UPSTREAM_REPOSITORY: cloudflare/cloudflared
+          REQUESTED_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
           set -euo pipefail
 
-          version=$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq ".tag_name")
+          if [[ -n "$REQUESTED_VERSION" ]]; then
+            version="$REQUESTED_VERSION"
+          else
+            version=$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq ".tag_name")
+          fi
           if [[ ! "$version" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+$ ]]; then
             echo "Unexpected upstream release version: $version"
             exit 1
@@ -54,9 +70,35 @@ jobs:
 
           branch="sync/upstream-${version}"
           git fetch origin "refs/heads/${branch}:refs/remotes/origin/${branch}" || true
+          if git show-ref --verify --quiet "refs/remotes/origin/${branch}" && \
+             git merge-base --is-ancestor "$release_commit" "refs/remotes/origin/${branch}"; then
+            echo "Sync branch ${branch} already contains upstream release ${version}; skipping overwrite to preserve manual fixes."
+            exit 0
+          fi
           git checkout -B "$branch" origin/master
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          open_or_update_issue() {
+            local title="$1"
+            local body_file="$2"
+            local existing
+            existing=$(
+              gh issue list \
+                --repo "$GITHUB_REPOSITORY" \
+                --state open \
+                --limit 100 \
+                --json number,title |
+                jq -r --arg title "$title" \
+                  '.[] | select(.title == $title) | .number' |
+                head -n 1
+            )
+            if [[ -n "$existing" ]]; then
+              gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body_file"
+            fi
+          }
 
           if ! git merge --no-ff "$release_commit" -m "Merge upstream cloudflared ${version}"; then
             conflict_files=$(git diff --name-only --diff-filter=U)
@@ -65,7 +107,7 @@ jobs:
             issue_title="Upstream sync conflict: ${version}"
             issue_body=$(mktemp)
             {
-              echo "The automatic merge of cloudflare/cloudflared ${version} has conflicts."
+              echo "The automatic merge of ${UPSTREAM_REPOSITORY} ${version} has conflicts."
               echo
               echo "Conflicting files:"
               echo
@@ -76,43 +118,82 @@ jobs:
               echo "Upstream release: https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${version}"
             } > "$issue_body"
 
-            issue_number=$(
-              gh issue list \
-                --repo "$GITHUB_REPOSITORY" \
-                --state open \
-                --limit 100 \
-                --json number,title |
-                jq -r --arg title "$issue_title" \
-                  '.[] | select(.title == $title) | .number' |
-                head -n 1
-            )
-
-            if [[ -n "$issue_number" ]]; then
-              gh issue edit "$issue_number" \
-                --repo "$GITHUB_REPOSITORY" \
-                --body-file "$issue_body"
-            else
-              gh issue create \
-                --repo "$GITHUB_REPOSITORY" \
-                --title "$issue_title" \
-                --body-file "$issue_body"
-            fi
-
+            open_or_update_issue "$issue_title" "$issue_body"
             exit 1
           fi
 
-          git push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          # Run quick build/test diagnostics so the Draft PR highlights semantic conflicts
+          # (e.g. test signature drift) even when GITHUB_TOKEN PRs do not trigger check.yaml.
+          check_log=$(mktemp)
+          if go build ./cmd/cloudflared >"$check_log" 2>&1 && \
+             go test ./proxy/... ./stream/... ./websocket/... ./metrics/... >>"$check_log" 2>&1; then
+            check_status="passed"
+          else
+            check_status="failed"
+          fi
+
+          go_mod_changed="false"
+          if ! git diff --quiet origin/master..HEAD -- go.mod; then
+            go_mod_changed="true"
+          fi
+
+          push_log=$(mktemp)
+          if ! git push --force-with-lease origin "HEAD:refs/heads/${branch}" >"$push_log" 2>&1; then
+            cat "$push_log"
+            if grep -q "without \`workflows\` permission" "$push_log"; then
+              workflow_files=$(git diff --name-only origin/master..HEAD -- .github/workflows)
+              issue_title="Upstream sync requires workflows permission: ${version}"
+              issue_body=$(mktemp)
+              {
+                echo "Upstream ${UPSTREAM_REPOSITORY} ${version} merged cleanly, but pushing \`${branch}\` was rejected because the merge updates workflow files and \`GITHUB_TOKEN\` lacks \`workflows\` permission."
+                echo
+                echo "Modified workflow files:"
+                echo
+                echo '```text'
+                echo "$workflow_files"
+                echo '```'
+                echo
+                echo "### How to fix"
+                echo
+                echo "- **Permanent fix**: Add a repository secret \`UPSTREAM_SYNC_TOKEN\` (PAT or GitHub App token with \`contents\`, \`pull-requests\`, \`issues\`, and \`workflows\` write permissions)."
+                echo "- **One-off manual merge**:"
+                echo
+                echo '```bash'
+                echo "git fetch upstream tag ${version}"
+                echo "git checkout -B ${branch} origin/master"
+                echo "git merge --no-ff ${version} -m \"Merge upstream cloudflared ${version}\""
+                echo "git push -u origin ${branch}"
+                echo '```'
+                echo
+                echo "Upstream release: https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${version}"
+              } > "$issue_body"
+              open_or_update_issue "$issue_title" "$issue_body"
+            fi
+            exit 1
+          fi
+          cat "$push_log"
 
           pr_title="Merge upstream cloudflared ${version}"
           pr_body=$(mktemp)
           {
-            echo "This Draft PR merges the upstream cloudflared ${version} release into the fork."
+            echo "This Draft PR merges upstream \`${UPSTREAM_REPOSITORY}\` \`${version}\` into the fork."
             echo
-            echo "Merge this PR with Create a merge commit."
-            echo
-            echo "Do not use squash or rebase."
-            echo
-            echo "Upstream release: https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${version}"
+            echo "- Merge this PR with **Create a merge commit** (do not squash or rebase)."
+            echo "- Upstream release: https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${version}"
+            echo "- Fork package build & test check (\`./cmd/cloudflared\`, \`./proxy/...\`, \`./stream/...\`, \`./websocket/...\`, \`./metrics/...\`): **${check_status}**"
+            if [[ "$go_mod_changed" == "true" ]]; then
+              echo "- \`go.mod\` changed in this release — remember to refresh \`go.duckmon.mod\` / \`go.duckmon.sum\` (see header comments in \`go.duckmon.mod\`) and check the Go version in \`Dockerfile.duckmon\`."
+            fi
+            if [[ "$check_status" != "passed" ]]; then
+              echo
+              echo "<details><summary>Build/test failure output</summary>"
+              echo
+              echo '```text'
+              tail -n 80 "$check_log"
+              echo '```'
+              echo
+              echo "</details>"
+            fi
           } > "$pr_body"
 
           pr_number=$(
@@ -126,13 +207,37 @@ jobs:
           )
 
           if [[ -n "$pr_number" ]]; then
+            gh pr edit "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$pr_body"
             echo "Updated existing PR #${pr_number}"
           else
-            gh pr create \
-              --repo "$GITHUB_REPOSITORY" \
-              --base master \
-              --head "$branch" \
-              --draft \
-              --title "$pr_title" \
-              --body-file "$pr_body"
+            pr_url=$(
+              gh pr create \
+                --repo "$GITHUB_REPOSITORY" \
+                --base master \
+                --head "$branch" \
+                --draft \
+                --title "$pr_title" \
+                --body-file "$pr_body"
+            )
+            pr_number="${pr_url##*/}"
+            echo "Created PR #${pr_number}"
           fi
+
+          # Close older superseded sync PRs and clean up their branches.
+          superseded=$(
+            gh pr list \
+              --repo "$GITHUB_REPOSITORY" \
+              --state open \
+              --limit 100 \
+              --json number,headRefName |
+              jq -r --arg current "$branch" \
+                '.[] | select(.headRefName | startswith("sync/upstream-")) | select(.headRefName != $current) | "\(.number) \(.headRefName)"'
+          )
+
+          while read -r old_pr old_branch; do
+            [[ -z "$old_pr" ]] && continue
+            gh pr close "$old_pr" \
+              --repo "$GITHUB_REPOSITORY" \
+              --comment "Superseded by #${pr_number} (${version})." \
+              --delete-branch || true
+          done <<< "$superseded"

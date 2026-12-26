@@ -1,15 +1,12 @@
 package tunnel
 
 import (
-	"bufio"
 	"context"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/trace"
-	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +19,7 @@ import (
 	"github.com/urfave/cli/v2"
 	"github.com/urfave/cli/v2/altsrc"
 
+	"github.com/cloudflare/cloudflared/bootstrap"
 	"github.com/cloudflare/cloudflared/cfapi"
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
 	cfdflags "github.com/cloudflare/cloudflared/cmd/cloudflared/flags"
@@ -32,14 +30,11 @@ import (
 	"github.com/cloudflare/cloudflared/credentials"
 	"github.com/cloudflare/cloudflared/diagnostic"
 	"github.com/cloudflare/cloudflared/edgediscovery"
-	"github.com/cloudflare/cloudflared/edgediscovery/allregions"
-	"github.com/cloudflare/cloudflared/features"
 	"github.com/cloudflare/cloudflared/ingress"
 	"github.com/cloudflare/cloudflared/logger"
 	"github.com/cloudflare/cloudflared/management"
 	"github.com/cloudflare/cloudflared/metrics"
 	"github.com/cloudflare/cloudflared/orchestration"
-	"github.com/cloudflare/cloudflared/prechecks"
 	"github.com/cloudflare/cloudflared/signal"
 	"github.com/cloudflare/cloudflared/supervisor"
 	"github.com/cloudflare/cloudflared/tlsconfig"
@@ -51,7 +46,6 @@ const (
 	//nolint:gosec // This is the Sentry DSN for cloudflared which is safe to be public
 	sentryDSN = "https://56a9c9fa5c364ab28f34b14f35ea0f1b:3e8827f6f9f740738eb11138f7bebb68@sentry.io/189878"
 
-	LogFieldCommand             = "command"
 	LogFieldExpandedPath        = "expandedPath"
 	LogFieldPIDPathname         = "pidPathname"
 	LogFieldTmpTraceFilename    = "tmpTraceFilename"
@@ -116,7 +110,6 @@ var (
 		"proxy-address",
 		"proxy-port",
 		cfdflags.LogLevel,
-		cfdflags.TransportLogLevel,
 		cfdflags.LogFile,
 		cfdflags.LogDirectory,
 		cfdflags.TraceOutput,
@@ -130,6 +123,8 @@ var (
 		"id",
 		cfdflags.LBPool,
 		cfdflags.ApiURL,
+		cfdflags.TunnelAPIURL,
+		cfdflags.FedTunnelAPIURL,
 		cfdflags.MetricsUpdateFreq,
 		cfdflags.Tag,
 		"heartbeat-interval",
@@ -147,7 +142,6 @@ var (
 		"compression-quality",
 		"use-reconnect-token",
 		"dial-edge-timeout",
-		"stdin-control",
 		cfdflags.Name,
 		cfdflags.Ui,
 		"quick-service",
@@ -242,6 +236,9 @@ func TunnelCommand(c *cli.Context) error {
 	// --url or --hello-world required
 	// --hostname optional
 	if name := c.String(cfdflags.Name); name != "" {
+		if err := rejectAllowedMailForNamedTunnel(c); err != nil {
+			return err
+		}
 		hostname, err := validation.ValidateHostname(c.String("hostname"))
 		if err != nil {
 			return errors.Wrap(err, "Invalid hostname provided")
@@ -272,6 +269,13 @@ func TunnelCommand(c *cli.Context) error {
 	}
 
 	return errors.New(tunnelCmdErrorMessage)
+}
+
+func rejectAllowedMailForNamedTunnel(c *cli.Context) error {
+	if len(c.StringSlice(cfdflags.AllowedMail)) > 0 {
+		return cliutil.UsageError("--allowed-mail is only supported for Quick Tunnels")
+	}
+	return nil
 }
 
 func Init(info *cliutil.BuildInfo, gracefulShutdown chan struct{}) {
@@ -401,32 +405,23 @@ func StartServer(
 		return fmt.Errorf("namedTunnel is nil")
 	}
 
-	logTransport := logger.CreateTransportLoggerFromContext(c, logger.EnableTerminalLog)
-
-	observer := connection.NewObserver(log, logTransport)
+	observer := connection.NewObserver(log)
 
 	// Send Quick Tunnel URL to UI if applicable
-	quickTunnelURL := namedTunnel.QuickTunnelUrl
-	if quickTunnelURL != "" {
-		observer.SendURL(quickTunnelURL)
+	if namedTunnel.IsQuickTunnel() {
+		observer.SendURL(namedTunnel.QuickTunnelUrl)
 	}
 
-	tunnelConfig, orchestratorConfig, err := prepareTunnelConfig(ctx, c, info, log, logTransport, observer, namedTunnel)
+	tunnelConfig, orchestratorConfig, err := prepareTunnelConfig(ctx, c, info, log, observer, namedTunnel)
 	if err != nil {
 		log.Err(err).Msg("Couldn't start tunnel")
 		return err
 	}
 	connectorID := tunnelConfig.ClientConfig.ConnectorID
-
-	// Run connectivity pre-checks for cloudflared. This runs in a separate
-	// goroutine, as we want to keep initializing cloudflared while prechecks
-	// are running. Prechecks are controlled via DNS flag for remote kill-switch capability.
-	if !tunnelConfig.ClientConfig.ConnectionFeaturesSnapshot().SkipPrechecks && !c.Bool(cfdflags.NoPrechecks) {
-		go runPrechecks(c, log, tunnelConfig.Region, tunnelConfig.ClientConfig.ConnectionFeaturesSnapshot().PostQuantum)
-	}
+	precheckReports := diagnostic.NewPrecheckReportStore()
 
 	// Disable ICMP packet routing for quick tunnels
-	if quickTunnelURL != "" {
+	if namedTunnel.IsQuickTunnel() {
 		tunnelConfig.ICMPRouterServer = nil
 	}
 
@@ -455,7 +450,14 @@ func StartServer(
 		logger.ManagementLogger,
 	)
 	internalRules := []ingress.Rule{ingress.NewManagementRule(mgmt)}
-	orchestrator, err := orchestration.NewOrchestrator(ctx, orchestratorConfig, tunnelConfig.Tags, internalRules, tunnelConfig.Log)
+	orchestrator, err := orchestration.NewOrchestratorWithHTTPRequestAuthorizer(
+		ctx,
+		orchestratorConfig,
+		tunnelConfig.Tags,
+		internalRules,
+		namedTunnel.QuickTunnelAuthorizer,
+		tunnelConfig.Log,
+	)
 	if err != nil {
 		return err
 	}
@@ -492,72 +494,24 @@ func StartServer(
 			tracker,
 			cliFlags,
 			sources,
+			diagnostic.WithPrecheckReportStore(precheckReports),
 		)
 		metricsConfig := metrics.Config{
 			ReadyServer:         readinessServer,
 			DiagnosticHandler:   diagnosticHandler,
-			QuickTunnelHostname: quickTunnelURL,
+			QuickTunnelHostname: namedTunnel.QuickTunnelUrl,
 			Orchestrator:        orchestrator,
 		}
 		errC <- metrics.ServeMetrics(metricsListener, ctx, metricsConfig, log)
 	}()
 
-	reconnectCh := make(chan supervisor.ReconnectSignal, c.Int(cfdflags.HaConnections))
-	if c.IsSet("stdin-control") {
-		log.Info().Msg("Enabling control through stdin")
-		go stdinControl(reconnectCh, log)
-	}
+	wg.Go(func() {
+		defer func() { log.Info().Msg("Tunnel server stopped") }()
+		startPrechecks := scheduleStartupPrechecks(ctx, &wg, tunnelConfig, c.String(cfdflags.Protocol), log, precheckReports)
+		errC <- supervisor.StartTunnelDaemon(ctx, tunnelConfig, orchestrator, connectedSignal, graceShutdownC, startPrechecks)
+	})
 
-	wg.Add(1)
-	go func() {
-		defer func() {
-			wg.Done()
-			log.Info().Msg("Tunnel server stopped")
-		}()
-		errC <- supervisor.StartTunnelDaemon(ctx, tunnelConfig, orchestrator, connectedSignal, reconnectCh, graceShutdownC)
-	}()
-
-	gracePeriod, err := gracePeriod(c)
-	if err != nil {
-		return err
-	}
-	return waitToShutdown(&wg, cancel, errC, graceShutdownC, gracePeriod, log)
-}
-
-// runPrechecks executes connectivity pre-checks and logs the results.
-// Pre-checks are diagnostic only and do not gate tunnel startup.
-func runPrechecks(c *cli.Context, log *zerolog.Logger, region string, pqMode features.PostQuantumMode) {
-	ipVersion := allregions.Auto
-	if ipVersionStr := c.String(cfdflags.EdgeIpVersion); ipVersionStr != "" {
-		parsedVersion, err := parseConfigIPVersion(ipVersionStr)
-		if err == nil {
-			ipVersion = parsedVersion
-		} else {
-			log.Warn().Str("edgeIpVersion", ipVersionStr).Err(err).Msg("Invalid edge-ip-version value, using auto")
-		}
-	}
-
-	cfg := prechecks.Config{
-		Region:           region,
-		IPVersion:        ipVersion,
-		EdgeAddrs:        c.StringSlice(cfdflags.Edge),
-		ProtocolOverride: c.String(cfdflags.Protocol),
-	}
-
-	dialers := prechecks.RunDialers{
-		DNSResolver:      &prechecks.EdgeDNSResolver{Log: log},
-		TCPDialer:        &prechecks.EdgeTCPDialer{},
-		QUICDialer:       &prechecks.EdgeQUICDialer{},
-		ManagementDialer: &prechecks.NetManagementDialer{Dialer: net.Dialer{}},
-	}
-
-	report := prechecks.Run(c.Context, c.String(cfdflags.CACert), cfg, pqMode, log, dialers)
-
-	// Output the human-readable table
-	cliutil.LogTable(log, report.String(), "CONNECTIVITY PRE-CHECKS")
-
-	// Also log structured results for log aggregation
-	report.LogEvent(log)
+	return waitToShutdown(&wg, cancel, errC, graceShutdownC, tunnelConfig.GracePeriod, log)
 }
 
 func waitToShutdown(wg *sync.WaitGroup,
@@ -579,7 +533,7 @@ func waitToShutdown(wg *sync.WaitGroup,
 			defer ticker.Stop()
 			select {
 			case <-ticker.C:
-			case <-errC:
+			case <-errC: //nolint:errcheck // Only wait for service termination during graceful shutdown.
 			}
 		}
 	}
@@ -592,7 +546,7 @@ func waitToShutdown(wg *sync.WaitGroup,
 	go func() {
 		for {
 			select {
-			case <-errC: // ignore
+			case <-errC: //nolint:errcheck // Discard errors while waiting for clean exit.
 			case <-stopDiscarding:
 				return
 			}
@@ -658,6 +612,7 @@ func tunnelFlags(shouldHide bool) []cli.Flag {
 	flags = append(flags, proxydns.ConfigureProxyDNSFlags(shouldHide)...) // removed feature, only kept to not break any script that might be setting these flags
 	flags = append(flags, []cli.Flag{
 		credentialsFileFlag,
+		featuresFlag,
 		altsrc.NewBoolFlag(&cli.BoolFlag{
 			Name:   cfdflags.IsAutoUpdated,
 			Usage:  "Signal the new process that Cloudflare Tunnel connector has been autoupdated",
@@ -771,9 +726,13 @@ func tunnelFlags(shouldHide bool) []cli.Flag {
 		}),
 		// Note TUN-3758 , we use Int because UInt is not supported with altsrc
 		altsrc.NewIntFlag(&cli.IntFlag{
-			Name:    cfdflags.Retries,
-			Value:   5,
-			Usage:   "Maximum number of retries for connection/protocol errors.",
+			Name:  cfdflags.Retries,
+			Value: 5,
+			Usage: fmt.Sprintf(
+				"Maximum number of retries for connection/protocol errors. "+
+					"Tunnel bootstrap uses this value up to %d (maximum backoff %s) and retries until it succeeds or is canceled.",
+				maxBootstrapBackoffExponent, maxBootstrapBackoffDelay,
+			),
 			EnvVars: []string{"TUNNEL_RETRIES"},
 			Hidden:  shouldHide,
 		}),
@@ -849,13 +808,6 @@ func tunnelFlags(shouldHide bool) []cli.Flag {
 			EnvVars: []string{"DIAL_EDGE_TIMEOUT"},
 			Hidden:  true,
 		}),
-		altsrc.NewBoolFlag(&cli.BoolFlag{
-			Name:    "stdin-control",
-			Usage:   "Control the process using commands sent through stdin",
-			EnvVars: []string{"STDIN_CONTROL"},
-			Hidden:  true,
-			Value:   false,
-		}),
 		altsrc.NewStringFlag(&cli.StringFlag{
 			Name:    cfdflags.Name,
 			Aliases: []string{"n"},
@@ -875,18 +827,18 @@ func tunnelFlags(shouldHide bool) []cli.Flag {
 			Value:  "https://api.trycloudflare.com",
 			Hidden: true,
 		}),
+		altsrc.NewStringSliceFlag(&cli.StringSliceFlag{
+			Name:   cfdflags.AllowedMail,
+			Usage:  "Email addresses or wildcard domains allowed to access a protected Quick Tunnel. May be repeated or comma-separated.",
+			Hidden: shouldHide,
+		}),
 		altsrc.NewIntFlag(&cli.IntFlag{
 			Name:    "max-fetch-size",
 			Usage:   `The maximum number of results that cloudflared can fetch from Cloudflare API for any listing operations needed`,
 			EnvVars: []string{"TUNNEL_MAX_FETCH_SIZE"},
 			Hidden:  true,
 		}),
-		altsrc.NewBoolFlag(&cli.BoolFlag{
-			Name:    cfdflags.PostQuantum,
-			Usage:   "When given creates an experimental post-quantum secure tunnel",
-			Aliases: []string{"pq"},
-			EnvVars: []string{"TUNNEL_POST_QUANTUM"},
-		}),
+		newPostQuantumFlag(shouldHide),
 		altsrc.NewBoolFlag(&cli.BoolFlag{
 			Name:    "management-diagnostics",
 			Usage:   "Enables the in-depth diagnostic routes to be made available over the management service (/debug/pprof, /metrics, etc.)",
@@ -962,6 +914,20 @@ func configureProxyFlags(shouldHide bool) []cli.Flag {
 	//nolint: prealloc
 	flags := []cli.Flag{
 		altsrc.NewStringFlag(&cli.StringFlag{
+			Name:    cfdflags.TunnelAPIURL,
+			Usage:   "Base URL for global tunnel bootstrap.",
+			Value:   bootstrap.GlobalBaseURL,
+			EnvVars: []string{"TUNNEL_API_BASE_URL"},
+			Hidden:  true,
+		}),
+		altsrc.NewStringFlag(&cli.StringFlag{
+			Name:    cfdflags.FedTunnelAPIURL,
+			Usage:   "Base URL for FedRAMP tunnel bootstrap.",
+			Value:   bootstrap.FedBaseURL,
+			EnvVars: []string{"TUNNEL_FED_API_BASE_URL"},
+			Hidden:  true,
+		}),
+		altsrc.NewStringFlag(&cli.StringFlag{
 			Name:    "url",
 			Value:   "http://localhost:8080",
 			Usage:   "Connect to the local webserver at `URL`.",
@@ -980,6 +946,14 @@ func configureProxyFlags(shouldHide bool) []cli.Flag {
 			Usage:   legacyTunnelFlag("specify if this tunnel is running as a SOCK5 Server"),
 			EnvVars: []string{"TUNNEL_SOCKS"},
 			Value:   false,
+			Hidden:  shouldHide,
+		}),
+		altsrc.NewBoolFlag(&cli.BoolFlag{
+			Name: cfdflags.DisablePathNormalization,
+			Usage: "Disable URL path normalization before matching ingress rules. Use this setting at your own risk." +
+				"An unnormalized request path could bypass Cloudflare Access rules and reach a protected origin.",
+			EnvVars: []string{"TUNNEL_DISABLE_PATH_NORMALIZATION"},
+			Value:   true,
 			Hidden:  shouldHide,
 		}),
 		altsrc.NewDurationFlag(&cli.DurationFlag{
@@ -1191,43 +1165,6 @@ func sshFlags(shouldHide bool) []cli.Flag {
 			EnvVars: []string{"TUNNEL_PROXY_PORT"},
 			Hidden:  shouldHide,
 		}),
-	}
-}
-
-func stdinControl(reconnectCh chan supervisor.ReconnectSignal, log *zerolog.Logger) {
-	helpStr := strings.Join([]string{
-		"Supported command:",
-		"reconnect [delay]",
-		"- restarts one randomly chosen connection with optional delay before reconnect\n",
-	}, "\n")
-
-	for {
-		scanner := bufio.NewScanner(os.Stdin)
-		for scanner.Scan() {
-			command := scanner.Text()
-			parts := strings.SplitN(command, " ", 2)
-
-			switch parts[0] {
-			case "":
-				continue
-			case "reconnect":
-				var reconnect supervisor.ReconnectSignal
-				if len(parts) > 1 {
-					var err error
-					if reconnect.Delay, err = time.ParseDuration(parts[1]); err != nil {
-						log.Error().Msg(err.Error())
-						continue
-					}
-				}
-				log.Info().Msgf("Sending %+v", reconnect)
-				reconnectCh <- reconnect
-			case "help":
-				log.Info().Msg(helpStr)
-			default:
-				log.Info().Str(LogFieldCommand, command).Msg("Unknown command")
-				log.Info().Msg(helpStr)
-			}
-		}
 	}
 }
 

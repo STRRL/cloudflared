@@ -23,15 +23,13 @@ const (
 	EnableTerminalLog  = false
 	DisableTerminalLog = true
 
-	dirPermMode  = 0744 // rwxr--r--
-	filePermMode = 0644 // rw-r--r--
+	dirPermMode  = 0o744 // rwxr--r--
+	filePermMode = 0o644 // rw-r--r--
 
 	consoleTimeFormat = time.RFC3339
 )
 
-var (
-	ManagementLogger *management.Logger
-)
+var ManagementLogger *management.Logger
 
 func init() {
 	zerolog.TimeFieldFormat = time.RFC3339
@@ -128,10 +126,6 @@ func newZerolog(loggerConfig *Config) *zerolog.Logger {
 	return &log
 }
 
-func CreateTransportLoggerFromContext(c *cli.Context, disableTerminal bool) *zerolog.Logger {
-	return createFromContext(c, cfdflags.TransportLogLevel, cfdflags.LogDirectory, disableTerminal)
-}
-
 func CreateLoggerFromContext(c *cli.Context, disableTerminal bool) *zerolog.Logger {
 	return createFromContext(c, cfdflags.LogLevel, cfdflags.LogDirectory, disableTerminal)
 }
@@ -194,7 +188,7 @@ func createConsoleLogger(config ConsoleConfig) io.Writer {
 	consoleOut := os.Stderr
 	return zerolog.ConsoleWriter{
 		Out:        colorable.NewColorable(consoleOut),
-		NoColor:    config.noColor || !term.IsTerminal(int(consoleOut.Fd())),
+		NoColor:    config.noColor || !term.IsTerminal(int(consoleOut.Fd())), //nolint:gosec // Fd() returns a uintptr that safely fits in int on all supported platforms
 		TimeFormat: consoleTimeFormat,
 	}
 }
@@ -216,7 +210,7 @@ func createFileWriter(config FileConfig) (io.Writer, error) {
 		fullpath := config.Fullpath()
 
 		// Try to open the existing file
-		logFile, err := os.OpenFile(fullpath, os.O_APPEND|os.O_WRONLY, filePermMode)
+		logFile, err := os.OpenFile(fullpath, os.O_APPEND|os.O_WRONLY, filePermMode) //nolint:gosec // Log file path is provided by the configured FileConfig.
 		if err != nil {
 			// If the existing file wasn't found, or couldn't be opened, just ignore
 			// it and recreate a new one.
@@ -236,8 +230,7 @@ func createFileWriter(config FileConfig) (io.Writer, error) {
 
 func createDirFile(config FileConfig) (io.Writer, error) {
 	if config.Dirname != "" {
-		err := os.MkdirAll(config.Dirname, dirPermMode)
-
+		err := os.MkdirAll(config.Dirname, dirPermMode) // nolint: gosec // the dirPermMode is <= 750
 		if err != nil {
 			return nil, fmt.Errorf("unable to create directories for new logfile: %s", err)
 		}
@@ -246,7 +239,7 @@ func createDirFile(config FileConfig) (io.Writer, error) {
 	mode := os.FileMode(filePermMode)
 
 	fullPath := filepath.Join(config.Dirname, config.Filename)
-	logFile, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, mode)
+	logFile, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, mode) //nolint:gosec // Log file path is constructed from the configured FileConfig.
 	if err != nil {
 		return nil, fmt.Errorf("unable to create a new logfile: %s", err)
 	}
@@ -256,7 +249,7 @@ func createDirFile(config FileConfig) (io.Writer, error) {
 
 func createRollingLogger(config RollingConfig) (io.Writer, error) {
 	rotatingFileInit.once.Do(func() {
-		if err := os.MkdirAll(config.Dirname, dirPermMode); err != nil {
+		if err := os.MkdirAll(config.Dirname, dirPermMode); err != nil { // nolint: gosec // the dirPermMode is <= 750
 			rotatingFileInit.creationError = err
 			return
 		}
